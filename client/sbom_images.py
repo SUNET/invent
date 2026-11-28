@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Collect image identities for Docker and Podman inventory rows."""
 
-from contextlib import contextmanager
+import argparse
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+import os
+from pathlib import PurePosixPath
 import re
 import shutil
 import subprocess
@@ -13,54 +14,61 @@ import tarfile
 import tempfile
 
 
-@contextmanager
-def image_archive(args, seekable):
+def read_manifest(archive, diff_ids):
+    sizes = {}
+    entry = None
+    for member in archive:
+        name = str(PurePosixPath(member.name))
+        sizes[name] = member.size
+        if name == "manifest.json":
+            if not member.isfile() or member.size > 16 * 1024 * 1024:
+                raise ValueError("invalid image archive manifest")
+            entry, = json.load(archive.extractfile(member))
+    if entry is None:
+        raise ValueError("image archive contains no manifest.json")
+    if diff_ids is None:
+        member = archive.getmember(entry["Config"])
+        if not member.isfile():
+            raise ValueError("invalid image archive config")
+        diff_ids = json.load(archive.extractfile(member))["rootfs"]["diff_ids"]
+    return entry, sizes, diff_ids
+
+
+def exported_manifest(args, diff_ids):
     with subprocess.Popen(args, stdout=subprocess.PIPE) as proc, proc.stdout as output:
-        if seekable:
-            # On older Docker APIs image inspect describes the default platform.
-            # Read a foreign platform's config from the selected archive itself.
+        if diff_ids is None:
+            # Older Docker APIs inspect the default platform. Read a foreign
+            # platform's config from the selected image export instead.
             with tempfile.TemporaryFile() as stream:
                 shutil.copyfileobj(output, stream, 1024 * 1024)
                 stream.seek(0)
                 with tarfile.open(fileobj=stream, mode="r:") as archive:
-                    yield archive
+                    result = read_manifest(archive, diff_ids)
         else:
             with tarfile.open(fileobj=output, mode="r|", bufsize=1024 * 1024) as archive:
-                yield archive
-            # A streaming reader can stop before the archive's final padding.
-            while output.read(1024 * 1024):
-                pass
+                result = read_manifest(archive, diff_ids)
+            # The tar reader stops at the end marker. Drain trailing padding
+            # before waiting for the exporter. On error the pipe closes first.
+            with open(os.devnull, "wb") as discard:
+                shutil.copyfileobj(output, discard, 1024 * 1024)
         if proc.wait():
             raise subprocess.CalledProcessError(proc.returncode, args)
+    return result
 
 
-def syft_digests(command, image_id, platform_args, diff_ids):
+def syft_digests(engine, image_id, platform, diff_ids):
     """Match Syft's daemon-source manifest (stereoscope/pkg/image/docker/manifest.go).
 
-    Docker archives identify their config by digest. The layer descriptors Syft
-    builds use the ordered config diff IDs and the sizes of the archive members.
-    Stream the native image. For a foreign platform, read the config from the
-    same export since older Docker APIs inspect only the default platform.
+    Docker archives identify their config by digest. Syft uses the ordered
+    config diff IDs and the sizes of the archive members for layer descriptors.
     """
-    sizes = {}
-    entry = None
-    save_options = ["--format", "docker-archive"] if command[-1] == "podman" else platform_args
-    args = [*command, "image", "save", *save_options, image_id]
-    with image_archive(args, seekable=diff_ids is None) as archive:
-        for member in archive:
-            name = str(PurePosixPath(member.name))
-            sizes[name] = member.size
-            if name == "manifest.json":
-                if not member.isfile() or member.size > 16 * 1024 * 1024:
-                    raise ValueError("invalid image archive manifest")
-                entry, = json.load(archive.extractfile(member))
-        if entry is None:
-            raise ValueError("image archive contains no manifest.json")
-        if diff_ids is None:
-            member = archive.getmember(entry["Config"])
-            if not member.isfile():
-                raise ValueError("invalid image archive config")
-            diff_ids = json.load(archive.extractfile(member))["rootfs"]["diff_ids"]
+    if engine == "podman":
+        args = ["podman", "image", "save", "--format", "docker-archive"]
+    else:
+        args = ["docker", "image", "save"]
+        if platform:
+            args.append("--platform=" + platform)
+    entry, sizes, diff_ids = exported_manifest([*args, "--", image_id], diff_ids)
 
     config = PurePosixPath(entry["Config"])
     match = re.fullmatch(r"([0-9a-f]{64})(?:\.json)?", config.name)
@@ -68,7 +76,7 @@ def syft_digests(command, image_id, platform_args, diff_ids):
         raise ValueError(f"image archive config is not content-addressed: {config}")
     config_hex = match.group(1)
     config_digest = f"sha256:{config_hex}"
-    if command[-1] == "podman" and image_id not in (config_hex, config_digest):
+    if engine == "podman" and image_id not in (config_hex, config_digest):
         raise ValueError("archive config differs from the running container's image ID")
     layer_paths = entry["Layers"] or []
     if len(layer_paths) != len(diff_ids):
@@ -89,70 +97,72 @@ def syft_digests(command, image_id, platform_args, diff_ids):
     return config_digest, "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def collect(owner, previous, command):
-    engine = command[-1]
+def platform_name(os_name, architecture, variant):
+    if not os_name or not architecture:
+        return None
+    parts = [os_name, architecture]
+    if variant:
+        parts.append(variant)
+    return "/".join(parts)
 
-    def query(*args):
-        return subprocess.check_output([*command, *args])
 
-    # The previous successfully published fact is root-owned. Scope reuse to
-    # this store and manifest; tags may have moved between inventory runs.
-    cached = {}
-    try:
-        prior_rows = json.loads(previous.read_bytes()).get(engine + "_ps") or []
-    except (FileNotFoundError, ValueError):
-        prior_rows = []
-    for row in prior_rows:
-        if row.get("Owner", "root") == owner and row.get("SyftManifestDigest"):
-            cached[row["ImageId"], row["ImageDigest"]] = (
-                row["ImageConfigDigest"], row["SyftManifestDigest"])
-
+def container_images(engine):
     if engine == "podman":
-        rows = json.loads(query("ps", "--no-trunc", "--format", "json"))
-    else:
-        rows = [json.loads(line) for line in query("ps", "--format", "{{json .}}").splitlines()]
-
-    images = {}
-    for row in rows:
-        platform_args = []
-        descriptor = {}
-        if engine == "podman":
+        listing = subprocess.check_output(["podman", "ps", "--no-trunc", "--format", "json"])
+        for row in json.loads(listing):
             image_id = row["ImageID"]
-            row["Owner"] = owner
             row["ImageId"] = image_id if image_id.startswith("sha256:") else f"sha256:{image_id}"
-        else:
-            container, = json.loads(query("container", "inspect", row["ID"]))
-            image_id = row["ImageId"] = container["Image"]
-            descriptor = container.get("ImageManifestDescriptor") or {}
-            platform = descriptor.get("platform") or {}
-            if platform.get("os") and platform.get("architecture"):
-                parts = [platform["os"], platform["architecture"]]
-                if platform.get("variant"):
-                    parts.append(platform["variant"])
-                platform_args = ["--platform", "/".join(parts)]
+            yield row, image_id, None, None
+        return
 
-        key = (image_id, tuple(platform_args), descriptor.get("digest"))
+    listing = subprocess.check_output(["docker", "ps", "--format", "{{json .}}"])
+    for line in listing.splitlines():
+        row = json.loads(line)
+        inspection = subprocess.check_output(["docker", "container", "inspect", "--", row["ID"]])
+        container, = json.loads(inspection)
+        row["ImageId"] = container["Image"]
+        descriptor = container.get("ImageManifestDescriptor") or {}
+        platform = descriptor.get("platform") or {}
+        selected_platform = platform_name(
+            platform.get("os"), platform.get("architecture"), platform.get("variant"))
+        yield row, row["ImageId"], descriptor.get("digest"), selected_platform
+
+
+def collect(engine, prior_rows):
+    # The caller supplies only the previous digests for this store.
+    cached = {
+        (row["ImageId"], row["ImageDigest"]): (row["ImageConfigDigest"], row["SyftManifestDigest"])
+        for row in prior_rows
+    }
+    executable = "podman" if engine == "podman" else "docker"
+    images = {}
+    rows = []
+    for row, image_id, descriptor_digest, platform in container_images(engine):
+        key = (image_id, descriptor_digest, platform)
         if key not in images:
-            # Query the immutable image used by this container, never its tag.
-            image, = json.loads(query("image", "inspect", image_id))
-            digest = image.get("Digest") if engine == "podman" else descriptor.get("digest")
+            inspection = subprocess.check_output([executable, "image", "inspect", "--", image_id])
+            image, = json.loads(inspection)
+            digest = image.get("Digest") if engine == "podman" else descriptor_digest
             cache_key = (row["ImageId"], digest)
             if cache_key not in cached:
                 diff_ids = image["RootFS"].get("Layers") or []
-                if platform_args:
-                    inspected = [image["Os"], image["Architecture"]]
-                    if image.get("Variant"):
-                        inspected.append(image["Variant"])
-                    if "/".join(inspected) != platform_args[-1]:
-                        diff_ids = None
-                cached[cache_key] = syft_digests(command, image_id, platform_args, diff_ids)
+                native = platform_name(image.get("Os"), image.get("Architecture"), image.get("Variant"))
+                if platform and platform != native:
+                    diff_ids = None
+                cached[cache_key] = syft_digests(engine, image_id, platform, diff_ids)
             config, syft_manifest = cached[cache_key]
             images[key] = {"ImageConfigDigest": config, "SyftManifestDigest": syft_manifest,
                            "ImageDigest": digest, "RepoDigests": image.get("RepoDigests") or []}
         row.update(images[key])
+        rows.append(row)
     return rows
 
 
 if __name__ == "__main__":
-    json.dump(collect(sys.argv[1], Path(sys.argv[2]), sys.argv[3:]), sys.stdout)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", choices=("docker", "podman"))
+    options = parser.parse_args()
+    with os.fdopen(3) as cache:
+        prior_rows = json.load(cache)
+    json.dump(collect(options.engine, prior_rows), sys.stdout)
     print()

@@ -46,7 +46,17 @@ client_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 collect_store() {
   local engine=$1 owner=$2
   shift 2
-  python3 "$client_dir/sbom_images.py" "$owner" "$fact_dir/${engine}_ps.json" "$@" "$engine"
+  local previous="$fact_dir/${engine}_ps.json"
+  if [[ ! -f $previous ]]; then previous=/dev/null; fi
+  # Open both files before switching users. The checkout can be private.
+  # Python reads its source on stdin and this store's cached digests on fd 3.
+  jq -Rs --arg key "${engine}_ps" --arg owner "$owner" '
+    try (fromjson | [.[$key][] | select((.Owner // "root") == $owner and .SyftManifestDigest)
+      | {ImageId, ImageDigest, ImageConfigDigest, SyftManifestDigest}]) catch []
+  ' "$previous" | "$@" python3 -I - "$engine" 3<&0 < "$client_dir/sbom_images.py" |
+    jq -es --arg engine "$engine" --arg owner "$owner" '
+      if length != 1 or (.[0] | type) != "array" then error("expected one container list")
+      elif $engine == "podman" then .[0] | map(. + {Owner: $owner}) else .[0] end'
 }
 
 if command -v docker >/dev/null; then
