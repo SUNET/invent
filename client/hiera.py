@@ -3,14 +3,14 @@
 import sys
 import os
 from pathlib import Path
-from pprint import pprint
+import json
 from typing import Any, Dict, Optional
 
 try:
     import yaml
 except ImportError:
     print(
-        "Invent hiera collector requires the PyYAML module\nInstall with: apt install python3-yaml",
+        "Invent hiera collector requires the PyYAML module\nInstall python3-yaml on Debian or python3-pyyaml on AlmaLinux",
         file=sys.stderr,
     )
     sys.exit(0)
@@ -54,7 +54,7 @@ def main():
     )
 
     for_puppet = {"hiera_meta": result}
-    pprint(for_puppet)
+    print(json.dumps(for_puppet, indent=2, default=str))
 
 
 if __name__ == "__main__":
