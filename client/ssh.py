@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import glob
 import os
-from pprint import pprint
+import json
 
 
 def parse_sshd_config(filepath="/etc/ssh/sshd_config") -> dict[str, str]:
@@ -44,7 +44,7 @@ def main():
     # Now update it with main file's output
     final_result.update(main_data)
     for_puppet = {"sshd_config": final_result}
-    pprint(for_puppet)
+    print(json.dumps(for_puppet, indent=2))
 
 
 if __name__ == "__main__":

@@ -1,87 +1,113 @@
 #!/bin/bash
-
-# Source env vars
+set -euo pipefail
+umask 077
+export PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin"
 source /etc/default/invent-client
 
 datadir="${INVENT_DIR}/data"
-export_endpoints=("${INVENT_EXPORT_ENDPOINT[@]}")
-fact_dir="/var/lib/puppet/facts.d"
-filename="${datadir}/data-$(date +%Y%m%dT%H%M%S).json"
-host_os="${INVENT_HOST_OS}"
-latest="${datadir}/latest.json"
-retention_days="${INVENT_RETENTION_DAYS}"
+fact_dir=/var/lib/puppet/facts.d
+mkdir -p -- "$datadir" "$fact_dir"
+# Serialize publication of facts, reports and first-use credentials.
+exec 9<"$datadir"
+flock 9
+stage=$(mktemp -d "$fact_dir/.invent.XXXXXXXX")
+report=$(mktemp "$datadir/.report.XXXXXXXX")
+trap 'rm -rf -- "$stage"; rm -f -- "$report"' EXIT
 
-# Gather packages
-parse_command="awk -v q='\"' '{print \"{\"q\"name\"q\": \"q\$1q\",\"q\"version\"q\": \"q\$2q\"}\"}' | jq -s ."
+# Preserve the existing array of package lists, including on an empty host.
+package_list() {
+  jq -Rn '{packages: [[inputs | split("\t") |
+    if length == 2 and all(.[]; length > 0) then {name: .[0], version: .[1]}
+    else error("expected a package name and version") end]]}'
+}
 
-case "${host_os}" in
+case "${INVENT_HOST_OS,,}" in
+  almalinux|centos|fedora|redhat|rocky)
+    rpm -qa --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}-%{RELEASE}\n' |
+      awk -F '\t' 'BEGIN {OFS="\t"} {print $1, ($2 == 0 ? "" : $2 ":") $3}' |
+      package_list
+    ;;
+  debian|ubuntu)
+    dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\n' |
+      awk -F '\t' 'BEGIN {OFS="\t"} $1 == "installed" {print $2, $3}' |
+      package_list
+    ;;
   alpine)
-    query_command="apk list -q"
-    parse_command="awk '{print \$1}' | sed 's/\-\\([0-9]\\)/ \1/' | ${parse_command}"
+    apk info -v | sed -E 's/^(.+)-([0-9][^-]*-r[0-9]+)$/\1\t\2/' | package_list
     ;;
-  centos | fedora | redhat)
-    query_command="rpm -qa"
-    parse_command="sed 's/\-\\([0-9]\\)/ \1/' |${parse_command}"
-    ;;
-  debian | ubuntu)
-    query_command="dpkg-query -W"
-    ;;
-  *)
-    query_command='echo {\"unknown\": \"none\"}'
-    parse_command='cat -'
-esac
+  *) echo '{"packages":[{"unknown":"none"}]}' ;;
+esac > "$stage/packages.json"
 
-# Gather structured data kernel fact
-kernel_fact="${fact_dir}/kernel.json"
-uname -rvmo | sed -e 's/ #/;#/' -e 's/ \([^ ]\+\) \([^ ]\+\)$/;\1;\2/'| \
-  awk -F ';' '{print "{ \"running-kernel\": { \"kernel-release\": \""$1"\",\"kernel-version\": \""$2"\", \"machine\": \""$3"\", \"operating-system\": \""$4"\" }}"}' | \
-  jq . > ${kernel_fact}
-# Gather structured data package fact
-package_fact="${fact_dir}/packages.json"
-echo "{
-        \"packages\": $(eval ${query_command} | eval ${parse_command} 2> /dev/null | jq -s .)
-      }" \
-    | jq . > ${package_fact}
+jq -n --arg release "$(uname -r)" --arg version "$(uname -v)" \
+  --arg machine "$(uname -m)" --arg os "$(uname -o)" \
+  '{"running-kernel":{"kernel-release":$release,"kernel-version":$version,machine:$machine,"operating-system":$os}}' > "$stage/kernel.json"
 
-# Only run if we have docker
-if [ $(which docker) ]; then
-  # Gather structured data docker fact
-  docker_fact="${fact_dir}/docker_ps.json"
-  for container in $(docker ps -q); do
-    docker ps  --format '{{json . }}' --filter "id=${container}" | jq '. |= . + '{"ImageId":$(docker inspect --format '{{json .Image }}' ${container})'}';
-  done | jq -s |jq -s  '{docker_ps: add}' > ${docker_fact}
+client_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+collect_store() {
+  local engine=$1 owner=$2
+  shift 2
+  python3 "$client_dir/sbom_images.py" "$owner" "$fact_dir/${engine}_ps.json" "$@" "$engine"
+}
 
+if command -v docker >/dev/null; then
+  collect_store docker root 9<&- | jq '{docker_ps:.}' > "$stage/docker_ps.json"
 fi
 
-# Export facts
-mkdir -p ${datadir}
-puppet facts --render-as json 2>/dev/null | jq . > ${filename}
-ln -f -s "${filename}" "${latest}"
-
-# Clean out old facts
-find ${datadir} -type f -mtime +${retention_days} -delete
-
-# Send data to inventory receiver
-if [[ -x /usr/bin/curl ]] && [[ ${#export_endpoints[@]} -gt 0 ]]; then
-  username=$(hostname -f)
-  pwfile="/opt/invent/passwd"
-  if [[ -f ${pwfile} ]]; then
-    password=$(cat ${pwfile})
-  else
-    mkdir -p $(basename ${pwfile})
-    password=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 256 | head -n 1)
-    echo ${password} > ${pwfile}
-  fi
-
-  for endpoint in "${export_endpoints[@]}"; do
-    if [[ -z "${endpoint}" ]]; then
-      # Can't post to empty strings
-      continue
-    fi
-
-    curl -X POST -H 'accept: application/json' \
-      -F "file=@${filename}" \
-      --user ${username}:${password}  \
-      "${endpoint}/host/${username}"
+# Run each Podman command as the store's owner, from a directory that user can enter.
+if command -v podman >/dev/null; then
+  collect_store podman root 9<&- > "$stage/podman.rows"
+  for account in "${INVENT_PODMAN_USERS[@]}"; do
+    uid=$(id -u -- "$account")
+    if [[ $uid == 0 ]]; then continue; fi
+    home=$(getent passwd "$account" | cut -d: -f6)
+    (cd / && collect_store podman "$account" runuser -u "$account" -- \
+      env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$home" USER="$account" \
+      LOGNAME="$account" XDG_RUNTIME_DIR="/run/user/$uid") 9<&- >> "$stage/podman.rows"
   done
+  jq -s '{podman_ps:add}' "$stage/podman.rows" > "$stage/podman_ps.json"
 fi
+
+for fact in kernel packages docker_ps podman_ps; do
+  if [[ -f $stage/$fact.json ]]; then
+    mv -f -- "$stage/$fact.json" "$fact_dir/$fact.json"
+  else
+    rm -f -- "$fact_dir/$fact.json"
+  fi
+done
+
+# OpenVox's bin directory is normally absent from root's cron PATH.
+puppet=$(command -v puppet || echo /opt/puppetlabs/bin/puppet)
+puppet_args=()
+if [[ -f /etc/puppet/puppet.conf ]]; then puppet_args=(--confdir /etc/puppet); fi
+"$puppet" facts "${puppet_args[@]}" --render-as json |
+  jq -e '(.values // .) as $facts | select(
+    ($facts.os | type) == "object" and ($facts.packages | type) == "array" and
+    ($facts."running-kernel" | type) == "object")' > "$report"
+
+filename="$datadir/data-$(date +%Y%m%dT%H%M%S%N).json"
+mv -- "$report" "$filename"
+ln -sfnT -- "$filename" "$datadir/latest.json"
+find "$datadir" -maxdepth 1 -type f -name 'data-*.json' -mtime "+$INVENT_RETENTION_DAYS" -delete
+
+if [[ ${#INVENT_EXPORT_ENDPOINT[@]} -eq 0 ]]; then exit 0; fi
+username=$(hostname -f)
+# Keep the existing identity when the report directory is customized.
+pwfile=/opt/invent/passwd
+if [[ ! -s $pwfile ]]; then
+  mkdir -p -- /opt/invent
+  od -An -N64 -tx1 /dev/urandom | tr -d ' \n' > "$pwfile"
+fi
+chmod 0600 "$pwfile"
+password=$(<"$pwfile")
+status=0
+for endpoint in "${INVENT_EXPORT_ENDPOINT[@]}"; do
+  if [[ -z $endpoint ]]; then continue; fi
+  if ! curl --silent --show-error --fail --connect-timeout 10 --max-time 120 \
+    --netrc-file <(printf 'default login %s password %s\n' "$username" "$password") \
+    --form "file=@$filename;type=application/json" "${endpoint%/}/host/$username" |
+    jq -e '.SUCCESS | strings' >/dev/null; then
+    echo "Invent upload failed for $endpoint" >&2
+    status=1
+  fi
+done
+exit "$status"
